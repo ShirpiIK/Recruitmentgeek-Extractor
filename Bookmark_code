@@ -8,9 +8,9 @@ javascript:(function(){
     const rawCities = prompt("2. Paste Cities (one per line, or leave empty):") || "";
     const cities = rawCities.split(/\r?\n/).map(c => c.trim());
 
-    const collegeKeywords = '(HR OR "Human Resources" OR Principal OR Director OR Dean OR Registrar OR "Placement Officer" OR TPO OR HOD OR Lecturer)';
-    const schoolKeywords = '(HR OR "Human Resources" OR Correspondent OR Principal OR "Vice Principal" OR Director OR Headmaster OR Headmistress OR Administrator OR Teacher)';
-    const companyKeywords = '(HR OR "Human Resources" OR "HR Manager" OR "Human Resources Executive" OR "HR & Admin Manager" OR "HR & Admin Executive" OR "HR Admin" OR "HR Administration" OR "Talent Acquisition" OR "Business Development Manager" OR CEO OR MD OR Director OR "General Manager")';
+    const companyKeywords = '(HR OR "Human Resources" OR "Talent Acquisition" OR Recruiter OR CEO OR Founder OR Director OR "Managing Director" OR "General Manager" OR Manager)';
+    const collegeKeywords = '(HR OR "Human Resources" OR Principal OR Director OR Chairman OR Dean OR Registrar OR HOD OR "Placement Officer" OR Professor)';
+    const schoolKeywords = '(HR OR Principal OR Correspondent OR Director OR Chairman OR "Vice Principal" OR Headmaster OR Headmistress OR Coordinator OR Teacher)';
 
     function getKeywordsForEntity(name) {
         const lower = name.toLowerCase();
