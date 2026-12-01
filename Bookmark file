@@ -1,0 +1,36 @@
+javascript:(function(){
+    const rawNames = prompt("1. Paste Company / College / School Names (one per line):");
+    if (!rawNames) return;
+
+    const names = rawNames.split(/\r?\n/).map(n => n.trim()).filter(Boolean);
+    if (names.length === 0) return;
+
+    const rawCities = prompt("2. Paste Cities (one per line, or leave empty):") || "";
+    const cities = rawCities.split(/\r?\n/).map(c => c.trim());
+
+    const collegeKeywords = '(HR OR "Human Resources" OR Principal OR Director OR Dean OR Registrar OR "Placement Officer" OR TPO OR HOD OR Lecturer)';
+    const schoolKeywords = '(HR OR "Human Resources" OR Correspondent OR Principal OR "Vice Principal" OR Director OR Headmaster OR Headmistress OR Administrator OR Teacher)';
+    const companyKeywords = '(HR OR "Human Resources" OR "HR Manager" OR "Human Resources Executive" OR "HR & Admin Manager" OR "HR & Admin Executive" OR "HR Admin" OR "HR Administration" OR "Talent Acquisition" OR "Business Development Manager" OR CEO OR MD OR Director OR "General Manager")';
+
+    function getKeywordsForEntity(name) {
+        const lower = name.toLowerCase();
+        if (/\b(college|colleges|university|universities|institute|institutes|institution|polytechnic|iit|nit|iiit)\b/.test(lower)) {
+            return collegeKeywords;
+        }
+        if (/\b(school|schools|academy|vidyalaya|vidhyalaya|matric|matriculation|cbse|icse|high school|higher secondary)\b/.test(lower)) {
+            return schoolKeywords;
+        }
+        return companyKeywords;
+    }
+
+    const batchId = Date.now();
+
+    names.forEach((entityName, idx) => {
+        const city = cities.length === 1 && names.length > 1 ? cities[0] : (cities[idx] || '');
+        const cleanSearchName = entityName.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+        const keywords = getKeywordsForEntity(entityName);
+        const q = `${cleanSearchName} ${city} ${keywords}`.replace(/\s+/g, ' ').trim();
+        const url = `https://recruitmentgeek.com/tools/linkedin/#gsc.tab=0&gsc.q=${encodeURIComponent(q)}&rg_batch=${batchId}&rg_idx=${idx}&rg_total=${names.length}&rg_name=${encodeURIComponent(entityName)}&rg_city=${encodeURIComponent(city)}`;
+        window.open(url, '_blank');
+    });
+})();
