@@ -1,0 +1,999 @@
+// ==UserScript==
+// @name         Recruitment Geek Top-1 Sheet Exporter (v8.9 - Editable URLs + Editable Target & Location)
+// @namespace    http://tampermonkey.net/
+// @version      8.9
+// @description  Allows direct inline editing of output URLs and current tab pick without affecting batch row order or clipboard copy, plus editable Target and Location inputs.
+// @match        *://recruitmentgeek.com/tools/linkedin*
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_setClipboard
+// @grant        GM_addValueChangeListener
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // --- Anti-Freeze Web Worker Timer (Prevents Chrome Background Tab Throttling) ---
+    const timerWorkerBlob = new Blob([`
+        const timers = {};
+        self.onmessage = function(e) {
+            const { cmd, id, ms } = e.data;
+            if (cmd === 'timeout') {
+                timers[id] = setTimeout(() => {
+                    delete timers[id];
+                    self.postMessage({ id });
+                }, ms);
+            } else if (cmd === 'interval') {
+                timers[id] = setInterval(() => {
+                    self.postMessage({ id });
+                }, ms);
+            } else if (cmd === 'clear') {
+                clearTimeout(timers[id]);
+                clearInterval(timers[id]);
+                delete timers[id];
+            }
+        };
+    `], { type: 'application/javascript' });
+
+    const timerWorker = new Worker(URL.createObjectURL(timerWorkerBlob));
+    let nextTimerId = 1;
+    const timerCallbacks = new Map();
+
+    timerWorker.onmessage = function(e) {
+        const cb = timerCallbacks.get(e.data.id);
+        if (cb) cb();
+    };
+
+    function workerSleep(ms) {
+        return new Promise(resolve => {
+            const id = nextTimerId++;
+            timerCallbacks.set(id, () => {
+                timerCallbacks.delete(id);
+                resolve();
+            });
+            timerWorker.postMessage({ cmd: 'timeout', id, ms });
+        });
+    }
+
+    function workerSetInterval(fn, ms) {
+        const id = nextTimerId++;
+        timerCallbacks.set(id, fn);
+        timerWorker.postMessage({ cmd: 'interval', id, ms });
+        return id;
+    }
+
+    function workerClearInterval(id) {
+        timerCallbacks.delete(id);
+        timerWorker.postMessage({ cmd: 'clear', id });
+    }
+    // -------------------------------------------------------------------------------
+
+    const defaultHierarchies = {
+        hr: [
+            "CHRO", "Chief Human Resources Officer", "VP HR", "Vice President HR",
+            "AVP HR", "Assistant Vice President HR",
+            "Head of HR", "HR Head", "Head of Human Resources", "Head of People",
+            "HR Director", "Director HR",
+            "DGM HR", "DGM - HR", "Deputy General Manager HR",
+            "AGM HR", "AGM - HR", "Assistant General Manager HR",
+            "Senior HR Manager", "HR Manager",
+            "Human Resources Manager", "Manager HR", "Assistant HR Manager",
+            "HR Business Partner", "HRBP", "Talent Acquisition Manager", "TA Manager",
+            "Talent Acquisition", "Recruitment Manager", "Lead Recruiter",
+            "Senior Recruiter", "Recruiter", "HR Executive", "HR Generalist",
+            "Human Resources", "HR","Human Resources Executive"
+        ],
+        company: [
+            "Business Owner", "Owner", "Proprietor",
+            "Chief Executive Officer", "CEO", "Founder", "Co-Founder",
+            "Managing Director", "MD",
+            "Chief Operating Officer", "COO", "Chief Financial Officer", "CFO",
+            "Chief Technology Officer", "CTO",
+            "Vice President", "VP", "Director",
+            "General Manager", "Deputy General Manager", "DGM",
+            "Head of Unit", "Plant Head", "Operations Manager",
+            "Production Manager", "Project Manager", "Product Manager",
+            "Regional Trade Marketing Manager", "Sales Manager", "Marketing Manager", "Manager",
+            "Deputy Manager", "Dy. Manager", "Dy Manager",
+            "Assistant Manager", "Asst. Manager", "Team Lead", "Business Development Manager"
+        ],
+        college: [
+            "Chairman", "Chancellor", "Vice Chancellor", "Pro Vice Chancellor",
+            "Principal", "Director", "Dean", "Registrar",
+            "HOD", "Head of Department", "Placement Officer", "TPO",
+            "Professor", "Associate Professor", "Assistant Professor", "Lecturer"
+        ],
+        school: [
+            "Correspondent", "Chairman", "Director", "Principal",
+            "Vice Principal", "Headmaster", "Headmistress",
+            "Academic Coordinator", "Administrator", "Coordinator", "Teacher"
+        ]
+    };
+
+    function mergeRoleLists(defaultList, savedList) {
+        if (!Array.isArray(savedList) || savedList.length === 0) {
+            return [...defaultList];
+        }
+        const seen = new Set(defaultList.map(r => r.toLowerCase()));
+        const extras = savedList.filter(r => !seen.has(r.toLowerCase()));
+        return [...defaultList, ...extras];
+    }
+
+    const savedHierarchies = JSON.parse(localStorage.getItem('rg_hierarchies')) || {};
+    let hierarchies = {
+        hr: mergeRoleLists(defaultHierarchies.hr, savedHierarchies.hr),
+        company: mergeRoleLists(defaultHierarchies.company, savedHierarchies.company),
+        college: mergeRoleLists(defaultHierarchies.college, savedHierarchies.college),
+        school: mergeRoleLists(defaultHierarchies.school, savedHierarchies.school)
+    };
+
+    let isScanning = false;
+
+    function getTabMeta() {
+        const hash = window.location.hash || '';
+        const batchMatch = hash.match(/rg_batch=(\d+)/);
+        const idxMatch = hash.match(/rg_idx=(\d+)/);
+        const totalMatch = hash.match(/rg_total=(\d+)/);
+        const cityMatch = hash.match(/rg_city=([^&]*)/);
+        const nameMatch = hash.match(/rg_name=([^&]*)/);
+        const queryMatch = hash.match(/gsc\.q=([^&]+)/);
+
+        return {
+            batchId: batchMatch ? batchMatch[1] : 'manual',
+            tabIndex: idxMatch ? parseInt(idxMatch[1], 10) : 0,
+            totalTabs: totalMatch ? parseInt(totalMatch[1], 10) : 1,
+            targetCity: cityMatch ? decodeURIComponent(cityMatch[1]).trim() : '',
+            targetName: nameMatch ? decodeURIComponent(nameMatch[1]).trim() : '',
+            query: queryMatch ? decodeURIComponent(queryMatch[1]) : 'Manual Search'
+        };
+    }
+
+    const tabMeta = getTabMeta();
+
+    function extractCoreTokens(str) {
+        const stopWords = new Set([
+            'pvt', 'private', 'ltd', 'limited', 'llp', 'inc', 'incorporated',
+            'corp', 'corporation', 'co', 'company', 'the', 'of', 'and', 'for', 'in', 'at'
+        ]);
+        const words = str
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter(w => w.length > 0 && !stopWords.has(w));
+
+        if (words.length > 0) return words;
+
+        return str
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter(w => w.length > 0);
+    }
+
+    function getEntityTokenGroups(rawName) {
+        if (!rawName) return [];
+        const groups = [];
+
+        const genericBracketQualifiers = new Set([
+            'india', 'bharat', 'asia', 'south', 'north', 'east', 'west', 'central',
+            'global', 'international', 'intl', 'worldwide', 'unit', 'division',
+            'branch', 'group', 'holdings', 'subsidiary', 'kerala', 'tamil', 'nadu',
+            'karnataka', 'maharashtra', 'gujarat', 'delhi', 'mumbai', 'chennai',
+            'bengaluru', 'bangalore', 'hyderabad', 'kolkata', 'pune', 'kochi', 'cochin'
+        ]);
+
+        const bracketMatches = rawName.match(/\(([^)]+)\)/g);
+        if (bracketMatches) {
+            bracketMatches.forEach(b => {
+                const inside = b.replace(/[()]/g, '').trim();
+                const tokens = extractCoreTokens(inside);
+                const hasSpecificAliasToken = tokens.some(t => !genericBracketQualifiers.has(t));
+                if (tokens.length > 0 && hasSpecificAliasToken) {
+                    groups.push(tokens);
+                }
+            });
+        }
+
+        const withoutBrackets = rawName.replace(/\([^)]*\)/g, ' ').trim();
+        const mainTokens = extractCoreTokens(withoutBrackets);
+        if (mainTokens.length > 0) {
+            groups.unshift(mainTokens);
+        }
+
+        return groups;
+    }
+
+    const abbreviationGroups = [
+        ['ind', 'inds', 'industry', 'industries', 'industrial'],
+        ['tech', 'techs', 'technology', 'technologies'],
+        ['engg', 'eng', 'engineering', 'engineers'],
+        ['intl', 'international'],
+        ['mfg', 'manufacturing', 'manufacturers'],
+        ['ent', 'enterprise', 'enterprises'],
+        ['asso', 'assoc', 'associates', 'association'],
+        ['chem', 'chemical', 'chemicals'],
+        ['pharma', 'pharmaceutical', 'pharmaceuticals'],
+        ['auto', 'automotive', 'automobiles'],
+        ['elec', 'electrical', 'electricals', 'electronics'],
+        ['sys', 'system', 'systems'],
+        ['sol', 'solution', 'solutions'],
+        ['svcs', 'service', 'services']
+    ];
+
+    function tokenToPattern(token) {
+        const lower = token.toLowerCase();
+        for (const group of abbreviationGroups) {
+            if (group.includes(lower)) {
+                return `(?:${group.join('|')})`;
+            }
+        }
+        return token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function buildStrictEntityRegexes(tokenGroups) {
+        const fillerPattern = '(?:[^a-z0-9]+(?:(?:pvt|private|ltd|limited|llp|inc|corp|corporation|co|company|the|of|and|for|in|at)[^a-z0-9]+)*)';
+        const optionalPrefix = '(?:(?:the|m\\/?s)\\s+)?';
+
+        return tokenGroups.map(group => {
+            const expandedTokens = group.map(t => tokenToPattern(t));
+            const joined = expandedTokens.join(fillerPattern);
+
+            return {
+                expStartRegex: new RegExp(`^[^a-z0-9]*${optionalPrefix}${joined}(?:$|[^a-z0-9])`, 'i'),
+                headlineBoundaryRegex: new RegExp(`(?:^|(?<!\\.)\\.|[|\\-–—,:]|\\b(?:at|with|for|in)\\b|@)\\s*${optionalPrefix}${joined}(?:$|[^a-z0-9])`, 'i'),
+                pastCompanyDateRegex: new RegExp(`${joined}[^\\n]{0,35}?\\b20\\d{2}\\s*[-–—]\\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)?\\s*20\\d{2}\\b`, 'i'),
+                pastAsRoleRegex: new RegExp(`${joined}(?:\\s*,\\s*[a-zA-Z\\s]{2,25})?\\s*,?\\s*\\bas\\s+(?:an?\\s+)?[a-zA-Z]`, 'i'),
+                companyTenureWindowRegex: new RegExp(`${joined}([^\\n]{0,65})`, 'i')
+            };
+        });
+    }
+
+    function hasInvalidPastDurationForEntity(snippet, regexObjects) {
+        const durationRx = /\b\d+\s*(?:yrs?|years?|mos?|months?)\b/i;
+        for (const rxObj of regexObjects) {
+            const match = snippet.match(rxObj.companyTenureWindowRegex);
+            if (match && match[1]) {
+                const afterCompanyText = match[1];
+                const durMatch = afterCompanyText.match(durationRx);
+                if (durMatch) {
+                    const textBeforeDuration = afterCompanyText.slice(0, durMatch.index);
+                    if (!/\bpresent\b/i.test(textBeforeDuration)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Dynamic Target & Location State
+    let currentTargetName = tabMeta.targetName;
+    let currentTargetCity = tabMeta.targetCity;
+    let strictEntityRegexes = buildStrictEntityRegexes(getEntityTokenGroups(currentTargetName));
+
+    function updateTargetEntity(newName) {
+        currentTargetName = (newName || '').trim();
+        const groups = getEntityTokenGroups(currentTargetName);
+        strictEntityRegexes = buildStrictEntityRegexes(groups);
+    }
+
+    function updateTargetLocation(newCity) {
+        currentTargetCity = (newCity || '').trim();
+        const headerTitleEl = document.getElementById('rg-header-title');
+        if (headerTitleEl) {
+            headerTitleEl.innerText = `📊 Tab #${tabMeta.tabIndex + 1} (${currentTargetCity || 'All Cities'})`;
+        }
+    }
+
+    function stripPersonNameFromTitle(rawTitle) {
+        if (!rawTitle) return '';
+        let cleaned = rawTitle.replace(/\s*\|\s*LinkedIn\s*$/i, '').replace(/\s*-\s*LinkedIn\s*$/i, '').trim();
+        const dashIdx = cleaned.search(/\s[-–—]\s/);
+        if (dashIdx !== -1) {
+            return cleaned.slice(dashIdx + 3).trim();
+        }
+        return cleaned;
+    }
+
+    function isTitleOwnedByTargetEntity(roleAndCompanyTitle, matchedRole, regexObjects) {
+        if (regexObjects.length === 0) return true;
+
+        if (regexObjects.some(rxObj => rxObj.headlineBoundaryRegex.test(roleAndCompanyTitle))) {
+            return true;
+        }
+
+        const escapedRole = matchedRole.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const leftover = roleAndCompanyTitle
+            .replace(new RegExp(`\\b${escapedRole}\\b`, 'i'), '')
+            .replace(/[^a-zA-Z0-9]/g, '')
+            .trim();
+
+        return leftover.length <= 2;
+    }
+
+    function buildCleanSnippetRoleScope(snippet) {
+        const formerWordRx = /\b(former|ex-|ex\s+|previously|past|retired)\b/i;
+        const educationRx = /\b(mba|b\.?tech|m\.?tech|b\.?e|m\.?e|b\.?sc|m\.?sc|b\.?com|m\.?com|bba|bca|mca|phd|university|college|institute|school|bachelor|master\s+of|diploma|education:)\b/i;
+        const endedDateRx = /\b20\d{2}\s*[-–—]\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)?\s*20\d{2}\b/i;
+        const durationRx = /\b\d+\s*(?:yrs?|years?|mos?|months?)\b/i;
+
+        const normalizedSnippet = snippet.replace(/\bpresent\s*·\s*(?=\d+\s*(?:yrs?|years?|mos?|months?)\b)/gi, 'Present - ');
+        const segments = normalizedSnippet.split(/·|\.\.\.|\.(?=\s+[A-Z])/);
+
+        const validSegments = segments.filter(seg => {
+            const s = seg.trim();
+            if (!s) return false;
+            if (formerWordRx.test(s)) return false;
+            if (educationRx.test(s)) return false;
+            if (endedDateRx.test(s) && !/\bpresent\b/i.test(s)) return false;
+            const durMatch = s.match(durationRx);
+            if (durMatch) {
+                const beforeDur = s.slice(0, durMatch.index);
+                if (!/\bpresent\b/i.test(beforeDur)) return false;
+            }
+            return true;
+        });
+
+        return validSegments.join(' | ');
+    }
+
+    function stripEducationCityMentions(text) {
+        return text
+            .replace(/education:\s*[^·\n]+/gi, ' ')
+            .replace(/\b(?:iim|iit|nit|iiit|xlri|mdi|bits|vit|srm|university|college|institute|school)\b(?:\s+of)?\s+[a-zA-Z]+/gi, ' ');
+    }
+
+    function evaluateLocationStatus(fullText, snippet, cityRegex) {
+        if (!cityRegex) return 'confirmed';
+
+        const cleanedLocationText = stripEducationCityMentions(fullText);
+        if (cityRegex.test(cleanedLocationText)) return 'confirmed';
+
+        const locMatch = snippet.match(/location:\s*([^·\n]+)/i);
+        if (locMatch) {
+            const locValue = locMatch[1].trim();
+            if (/^\d{6}\b/.test(locValue)) return 'confirmed';
+            if (/^\.\.\./.test(locValue)) return 'truncated';
+            return 'mismatch';
+        }
+
+        return 'truncated';
+    }
+
+    // Dual-Storage Sync
+    const batchMetaPayload = { batchId: tabMeta.batchId, total: tabMeta.totalTabs };
+    try { localStorage.setItem('rg_active_batch', JSON.stringify(batchMetaPayload)); } catch (e) {}
+    GM_setValue('rg_active_batch', batchMetaPayload);
+
+    function getActiveBatchMeta() {
+        let meta = null;
+        try {
+            const rawMeta = localStorage.getItem('rg_active_batch');
+            if (rawMeta) meta = JSON.parse(rawMeta);
+        } catch (e) {}
+        if (!meta) {
+            meta = GM_getValue('rg_active_batch', { batchId: tabMeta.batchId, total: tabMeta.totalTabs });
+        }
+        return meta;
+    }
+
+    function saveIndexResult(batchId, index, val) {
+        const key = `rg_res_${batchId}_${index}`;
+        try { localStorage.setItem(key, val); } catch (e) {}
+        GM_setValue(key, val);
+    }
+
+    function saveTabResult(val) {
+        saveIndexResult(tabMeta.batchId, tabMeta.tabIndex, val);
+        const thisPickInput = document.getElementById('rg-this-pick');
+        if (thisPickInput && document.activeElement !== thisPickInput) {
+            thisPickInput.value = val;
+            thisPickInput.style.color = val === "NA" ? "#f38ba8" : "#a6e3a1";
+        }
+        refreshBatchUI();
+    }
+
+    function readSharedResult(key) {
+        try {
+            const localVal = localStorage.getItem(key);
+            if (localVal !== null) return localVal;
+        } catch (e) {}
+        return GM_getValue(key, null);
+    }
+
+    function getBatchSummary() {
+        const meta = getActiveBatchMeta();
+        const lines = [];
+        let readyCount = 0;
+        let timeoutCount = 0;
+
+        for (let i = 0; i < meta.total; i++) {
+            const val = readSharedResult(`rg_res_${meta.batchId}_${i}`);
+            if (val !== null) {
+                readyCount++;
+                if (val === "TIMEOUT") timeoutCount++;
+                lines.push(val);
+            } else {
+                lines.push("WAITING...");
+            }
+        }
+        return { lines, readyCount, timeoutCount, total: meta.total, batchId: meta.batchId };
+    }
+
+    // Create Floating UI Panel
+    const panel = document.createElement('div');
+    panel.id = 'rg-main-panel';
+    Object.assign(panel.style, {
+        position: 'fixed',
+        top: '80px',
+        right: '20px',
+        width: '340px',
+        maxHeight: '85vh',
+        overflowY: 'auto',
+        backgroundColor: '#1e1e2e',
+        color: '#cdd6f4',
+        padding: '16px',
+        borderRadius: '12px',
+        boxShadow: '0 10px 30px rgba(0,0,0,0.5)',
+        zIndex: '2147483647',
+        fontFamily: 'system-ui, -apple-system, sans-serif',
+        fontSize: '13px',
+        border: '2px solid #313244',
+        transition: 'border-color 0.3s ease'
+    });
+
+    panel.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; border-bottom:1px solid #313244; padding-bottom:8px;">
+            <strong id="rg-header-title" style="font-size:14px; color:#89b4fa;">📊 Tab #${tabMeta.tabIndex + 1} (${currentTargetCity || 'All Cities'})</strong>
+            <button id="rg-toggle-ui" style="background:none; border:none; color:#a6adc8; cursor:pointer; font-size:16px;">—</button>
+        </div>
+        <div id="rg-body">
+            <div style="font-size:11px; color:#cba6f7; background:#181825; padding:6px 8px; border-radius:6px; margin-bottom:8px; border:1px solid #313244; display:flex; flex-direction:column; gap:5px;">
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <span style="white-space:nowrap; min-width:64px;">🎯 <strong>Target:</strong></span>
+                    <input id="rg-target-input" type="text" placeholder="Any Company (or edit...)" style="flex:1; min-width:0; background:#313244; color:#f5e0dc; border:1px solid #45475a; border-radius:4px; padding:3px 6px; font-size:11px; font-weight:600; outline:none;" />
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <span style="white-space:nowrap; min-width:64px;">📍 <strong>Location:</strong></span>
+                    <input id="rg-city-input" type="text" placeholder="All Cities (or edit...)" style="flex:1; min-width:0; background:#313244; color:#94e2d5; border:1px solid #45475a; border-radius:4px; padding:3px 6px; font-size:11px; font-weight:600; outline:none;" />
+                </div>
+            </div>
+
+            <div id="rg-timeout-banner" style="display:none; background:#f38ba8; color:#11111b; font-weight:bold; padding:8px; border-radius:6px; margin-bottom:10px; font-size:12px; text-align:center;">
+                ⚠️ TIMEOUT ALERT: Slow network! Click "Re-Scan This Tab" below.
+            </div>
+
+            <div style="display:flex; gap:6px; margin-bottom:8px;">
+                <select id="rg-category" style="flex:1; padding:6px; background:#313244; color:#fff; border:1px solid #45475a; border-radius:6px; font-size:12px;">
+                    <option value="auto">✨ Auto Fallback Category</option>
+                    <option value="company">🏢 Company Fallback</option>
+                    <option value="college">🎓 College Fallback</option>
+                    <option value="school">🏫 School Fallback</option>
+                </select>
+                <button id="rg-edit-roles-btn" style="padding:6px 10px; background:#45475a; color:#fff; border:none; border-radius:6px; cursor:pointer; font-size:12px;">
+                    ⚙️ Roles
+                </button>
+            </div>
+
+            <div id="rg-roles-editor" style="display:none; margin-bottom:10px; background:#181825; padding:8px; border-radius:6px;">
+                <label style="font-size:11px; color:#f9e2af;">Top to Lower order (comma separated):</label>
+                <select id="rg-edit-cat-select" style="width:100%; padding:4px; margin:4px 0; background:#313244; color:#fff; border:none; border-radius:4px;">
+                    <option value="hr">🔥 HR Roles (Priority 1)</option>
+                    <option value="company">🏢 Company Roles (Fallback)</option>
+                    <option value="college">🎓 College Roles (Fallback)</option>
+                    <option value="school">🏫 School Roles (Fallback)</option>
+                </select>
+                <textarea id="rg-roles-textarea" rows="4" style="width:100%; box-sizing:border-box; background:#313244; color:#fff; border:1px solid #585b70; border-radius:4px; padding:6px; font-size:12px;"></textarea>
+                <div style="display:flex; gap:6px; margin-top:6px;">
+                    <button id="rg-save-roles" style="flex:2; padding:6px; background:#a6e3a1; color:#11111b; font-weight:bold; border:none; border-radius:4px; cursor:pointer;">Save Roles</button>
+                    <button id="rg-reset-roles" style="flex:1; padding:6px; background:#fab387; color:#11111b; font-weight:bold; border:none; border-radius:4px; cursor:pointer;">Reset</button>
+                </div>
+            </div>
+
+            <button id="rg-scan-btn" style="width:100%; padding:8px; background:#313244; color:#89b4fa; font-weight:bold; border:1px solid #89b4fa; border-radius:6px; cursor:pointer; font-size:12px;">
+                🔄 Re-Scan This Tab
+            </button>
+
+            <div id="rg-status" style="margin-top:8px; font-size:12px; color:#f9e2af; text-align:center;">Waiting for search results...</div>
+
+            <div style="margin-top:10px; background:#181825; padding:8px; border-radius:6px; border:1px solid #313244;">
+                <div id="rg-pick-label" style="font-size:11px; color:#a6adc8; margin-bottom:4px;">This Tab's Pick (Editable):</div>
+                <input id="rg-this-pick" type="text" value="Scanning..." style="width:100%; box-sizing:border-box; background:#11111b; color:#a6e3a1; border:1px solid #45475a; border-radius:4px; padding:4px 6px; font-size:11px; font-family:monospace; outline:none;" />
+            </div>
+
+            <div style="margin-top:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <span id="rg-batch-progress" style="font-weight:bold; color:#f9e2af; font-size:12px;">Tabs Ready: 0 / ${tabMeta.totalTabs}</span>
+                    <span id="rg-timeout-count" style="font-weight:bold; color:#f38ba8; font-size:11px;"></span>
+                </div>
+                <textarea id="rg-output" rows="8" spellcheck="false" style="width:100%; box-sizing:border-box; background:#11111b; color:#a6e3a1; border:1px solid #45475a; border-radius:6px; padding:6px; font-size:11px; white-space:pre; overflow-x:auto; outline:none;"></textarea>
+
+                <div style="display:flex; gap:6px; margin-top:8px;">
+                    <button id="rg-copy-btn" style="flex:2; padding:9px; background:#a6e3a1; color:#11111b; font-weight:bold; border:none; border-radius:6px; cursor:pointer; font-size:12px;">
+                        📋 Copy Sheet Column
+                    </button>
+                    <button id="rg-clear-btn" style="flex:1; padding:9px; background:#f38ba8; color:#11111b; font-weight:bold; border:none; border-radius:6px; cursor:pointer; font-size:12px;">
+                        🗑️ Clear
+                    </button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(panel);
+
+    const targetInputEl = document.getElementById('rg-target-input');
+    targetInputEl.value = currentTargetName;
+    targetInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            updateTargetEntity(targetInputEl.value);
+            updateTargetLocation(cityInputEl.value);
+            runAutoScan();
+        }
+    });
+
+    const cityInputEl = document.getElementById('rg-city-input');
+    cityInputEl.value = currentTargetCity;
+    cityInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            updateTargetEntity(targetInputEl.value);
+            updateTargetLocation(cityInputEl.value);
+            runAutoScan();
+        }
+    });
+
+    // Inline Edit Listener for "This Tab's Pick" input
+    const thisPickInputEl = document.getElementById('rg-this-pick');
+    function commitThisPickEdit() {
+        const editedVal = thisPickInputEl.value.trim() || "NA";
+        thisPickInputEl.value = editedVal;
+        thisPickInputEl.style.color = editedVal === "NA" ? "#f38ba8" : "#a6e3a1";
+        document.getElementById('rg-pick-label').innerText = "Result: ✏️ Manually Edited";
+        saveIndexResult(tabMeta.batchId, tabMeta.tabIndex, editedVal);
+        refreshBatchUI();
+    }
+    thisPickInputEl.addEventListener('change', commitThisPickEdit);
+    thisPickInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            commitThisPickEdit();
+            thisPickInputEl.blur();
+        }
+    });
+
+    // Inline Edit Listener for Batch Output Textarea (Preserves exact line-by-line order)
+    const outputEl = document.getElementById('rg-output');
+    function syncEditedBatchLines() {
+        const meta = getActiveBatchMeta();
+        const editedLines = outputEl.value.split('\n');
+        for (let i = 0; i < meta.total; i++) {
+            if (i < editedLines.length) {
+                const lineVal = editedLines[i].trim();
+                const currentStored = readSharedResult(`rg_res_${meta.batchId}_${i}`);
+                if (lineVal !== '' && lineVal !== 'WAITING...' && lineVal !== currentStored) {
+                    saveIndexResult(meta.batchId, i, lineVal);
+                    if (meta.batchId === tabMeta.batchId && i === tabMeta.tabIndex && document.activeElement !== thisPickInputEl) {
+                        thisPickInputEl.value = lineVal;
+                        thisPickInputEl.style.color = lineVal === "NA" ? "#f38ba8" : "#a6e3a1";
+                    }
+                }
+            }
+        }
+    }
+    outputEl.addEventListener('input', syncEditedBatchLines);
+    outputEl.addEventListener('blur', () => {
+        syncEditedBatchLines();
+        refreshBatchUI();
+    });
+
+    function refreshBatchUI() {
+        const summary = getBatchSummary();
+        document.getElementById('rg-batch-progress').innerText = `Tabs Ready: ${summary.readyCount} / ${summary.total}`;
+
+        // Do not overwrite textarea while user is actively typing/editing inside it
+        if (document.activeElement !== outputEl) {
+            const newText = summary.lines.join('\n');
+            if (outputEl.value !== newText) {
+                outputEl.value = newText;
+            }
+        }
+
+        // Keep current tab's pick box synced if another tab updated its slot
+        const myCurrentVal = readSharedResult(`rg_res_${tabMeta.batchId}_${tabMeta.tabIndex}`);
+        if (myCurrentVal !== null && document.activeElement !== thisPickInputEl && thisPickInputEl.value !== myCurrentVal) {
+            thisPickInputEl.value = myCurrentVal;
+            thisPickInputEl.style.color = myCurrentVal === "NA" ? "#f38ba8" : "#a6e3a1";
+        }
+
+        const timeoutCountEl = document.getElementById('rg-timeout-count');
+        if (summary.timeoutCount > 0) {
+            timeoutCountEl.innerText = `⚠️ Timeouts: ${summary.timeoutCount}`;
+        } else {
+            timeoutCountEl.innerText = '';
+        }
+    }
+
+    // Instant Same-Origin localStorage + GM Sync Listeners
+    window.addEventListener('storage', (e) => {
+        if (e.key && e.key.startsWith('rg_')) {
+            refreshBatchUI();
+        }
+    });
+    if (typeof GM_addValueChangeListener !== 'undefined') {
+        GM_addValueChangeListener('rg_active_batch', refreshBatchUI);
+        for (let i = 0; i < Math.max(tabMeta.totalTabs, 30); i++) {
+            GM_addValueChangeListener(`rg_res_${tabMeta.batchId}_${i}`, refreshBatchUI);
+        }
+    }
+    window.addEventListener('focus', refreshBatchUI);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshBatchUI();
+    });
+    workerSetInterval(refreshBatchUI, 1200);
+    refreshBatchUI();
+
+    // UI Toggle
+    const toggleBtn = document.getElementById('rg-toggle-ui');
+    const bodyDiv = document.getElementById('rg-body');
+    toggleBtn.onclick = () => {
+        if (bodyDiv.style.display === 'none') {
+            bodyDiv.style.display = 'block';
+            toggleBtn.innerText = '—';
+        } else {
+            bodyDiv.style.display = 'none';
+            toggleBtn.innerText = '+';
+        }
+    };
+
+    // Role Editor Logic
+    const editRolesBtn = document.getElementById('rg-edit-roles-btn');
+    const rolesEditor = document.getElementById('rg-roles-editor');
+    const editCatSelect = document.getElementById('rg-edit-cat-select');
+    const rolesTextarea = document.getElementById('rg-roles-textarea');
+    const saveRolesBtn = document.getElementById('rg-save-roles');
+    const resetRolesBtn = document.getElementById('rg-reset-roles');
+
+    function loadRolesToEditor() {
+        rolesTextarea.value = hierarchies[editCatSelect.value].join(', ');
+    }
+    editRolesBtn.onclick = () => {
+        rolesEditor.style.display = rolesEditor.style.display === 'none' ? 'block' : 'none';
+        loadRolesToEditor();
+    };
+    editCatSelect.onchange = loadRolesToEditor;
+    saveRolesBtn.onclick = () => {
+        const cat = editCatSelect.value;
+        hierarchies[cat] = rolesTextarea.value.split(',').map(r => r.trim()).filter(r => r.length > 0);
+        localStorage.setItem('rg_hierarchies', JSON.stringify(hierarchies));
+        rolesEditor.style.display = 'none';
+        runAutoScan();
+    };
+    resetRolesBtn.onclick = () => {
+        const cat = editCatSelect.value;
+        hierarchies[cat] = [...defaultHierarchies[cat]];
+        localStorage.setItem('rg_hierarchies', JSON.stringify(hierarchies));
+        loadRolesToEditor();
+        runAutoScan();
+    };
+
+    function detectCategory() {
+        const selected = document.getElementById('rg-category').value;
+        if (selected !== 'auto') return selected;
+
+        const searchInput = document.querySelector('input.gsc-input');
+        const hashQuery = decodeURIComponent(window.location.hash || '');
+        const combinedQuery = `${currentTargetName} ${searchInput ? searchInput.value : ''} ${hashQuery}`.toLowerCase();
+
+        if (combinedQuery.includes('college') || combinedQuery.includes('university') || combinedQuery.includes('institute') || combinedQuery.includes('polytechnic')) {
+            return 'college';
+        } else if (combinedQuery.includes('school') || combinedQuery.includes('academy') || combinedQuery.includes('vidyalaya') || combinedQuery.includes('matric')) {
+            return 'school';
+        }
+        return 'company';
+    }
+
+    function scrapeCurrentPage() {
+        const results = [];
+        const items = document.querySelectorAll('.gsc-webResult.gsc-result');
+        items.forEach(item => {
+            const titleEl = item.querySelector('a.gs-title');
+            const snippetEl = item.querySelector('.gs-snippet');
+            if (titleEl && titleEl.href) {
+                const url = titleEl.href.split('?')[0];
+                if (url.includes('linkedin.com/in/')) {
+                    const title = titleEl.innerText || '';
+                    const snippet = snippetEl ? snippetEl.innerText : '';
+                    results.push({ url, title, snippet, text: `${title} ${snippet}` });
+                }
+            }
+        });
+        return results;
+    }
+
+    function findBestRoleRank(textToCheck, roleList) {
+        for (let idx = 0; idx < roleList.length; idx++) {
+            const role = roleList[idx];
+            const escapedRole = role.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const regex = new RegExp(`\\b${escapedRole}\\b`, 'i');
+            if (regex.test(textToCheck)) {
+                return idx;
+            }
+        }
+        return Infinity;
+    }
+
+    async function runAutoScan() {
+        if (isScanning) return;
+        isScanning = true;
+
+        try {
+            updateTargetEntity(targetInputEl.value);
+            updateTargetLocation(cityInputEl.value);
+
+            document.getElementById('rg-timeout-banner').style.display = 'none';
+            panel.style.borderColor = '#313244';
+
+            const statusEl = document.getElementById('rg-status');
+            const pickLabelEl = document.getElementById('rg-pick-label');
+
+            const currentPageEl = document.querySelector('.gsc-cursor-current-page');
+            if (currentPageEl && currentPageEl.innerText.trim() !== '1') {
+                const page1Btn = Array.from(document.querySelectorAll('.gsc-cursor-page')).find(btn => btn.innerText.trim() === '1');
+                if (page1Btn) {
+                    statusEl.innerText = `Returning to Page 1...`;
+                    page1Btn.click();
+                    await workerSleep(1800);
+                }
+            }
+
+            let allCollected = [];
+            const fallbackCategory = detectCategory();
+            const hrRoleList = hierarchies.hr;
+            const fallbackRoleList = hierarchies[fallbackCategory];
+
+            statusEl.innerText = `Scanning Page 1 (4-Tier Priority)...`;
+            allCollected.push(...scrapeCurrentPage());
+
+            for (let pageNum = 2; pageNum <= 2; pageNum++) {
+                const pageBtns = Array.from(document.querySelectorAll('.gsc-cursor-page'));
+                const targetBtn = pageBtns.find(btn => btn.innerText.trim() === String(pageNum));
+
+                if (targetBtn) {
+                    statusEl.innerText = `Scanning Page ${pageNum} (4-Tier Priority)...`;
+                    targetBtn.click();
+                    await workerSleep(2200);
+                    allCollected.push(...scrapeCurrentPage());
+                } else {
+                    break;
+                }
+            }
+
+            const uniqueMap = new Map();
+            allCollected.forEach(item => {
+                if (!uniqueMap.has(item.url)) {
+                    uniqueMap.set(item.url, item);
+                }
+            });
+
+            const confirmedBuckets = {
+                t1Hr: [],
+                t1Top: [],
+                t2Hr: [],
+                t2Top: []
+            };
+
+            const truncatedBuckets = {
+                t1Hr: [],
+                t1Top: [],
+                t2Hr: [],
+                t2Top: []
+            };
+
+            let cityRegex = null;
+            if (currentTargetCity) {
+                const escapedCity = currentTargetCity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                cityRegex = new RegExp(`(?:^|[^a-zA-Z0-9])${escapedCity}(?:$|[^a-zA-Z0-9])`, 'i');
+            }
+
+            const formerRegex = /\b(former|ex-|ex\s+|previously|past|retired)\b/i;
+            const internRegex = /\b(intern|interns|internship|internships)\b/i;
+
+            uniqueMap.forEach((item, url) => {
+                const { title, snippet, text } = item;
+
+                if (internRegex.test(text)) {
+                    return;
+                }
+
+                const roleAndCompanyTitle = stripPersonNameFromTitle(title);
+                const headlineScope = `${roleAndCompanyTitle} | ${snippet.slice(0, 120)}`;
+
+                if (formerRegex.test(headlineScope)) {
+                    return;
+                }
+
+                if (strictEntityRegexes.length > 0) {
+                    const expMatch = snippet.match(/experience:\s*(.*?)(?=·|location:|$)/i);
+                    let isCurrentEntityMatch = false;
+
+                    if (expMatch) {
+                        const firstExpSegment = expMatch[1].trim();
+                        if (!formerRegex.test(firstExpSegment)) {
+                            isCurrentEntityMatch = strictEntityRegexes.some(rxObj => rxObj.expStartRegex.test(firstExpSegment));
+                        }
+                    } else {
+                        const hasPastCompanyDate = strictEntityRegexes.some(
+                            rxObj => rxObj.pastCompanyDateRegex.test(snippet) && !/\bpresent\b/i.test(snippet)
+                        );
+                        if (hasPastCompanyDate) return;
+
+                        const hasPastAsRole = strictEntityRegexes.some(
+                            rxObj => rxObj.pastAsRoleRegex.test(snippet) && !/\bpresent\b/i.test(snippet)
+                        );
+                        if (hasPastAsRole) return;
+
+                        if (hasInvalidPastDurationForEntity(snippet, strictEntityRegexes)) {
+                            return;
+                        }
+
+                        isCurrentEntityMatch = strictEntityRegexes.some(rxObj => rxObj.headlineBoundaryRegex.test(headlineScope));
+                    }
+
+                    if (!isCurrentEntityMatch) return;
+                }
+
+                const locStatus = evaluateLocationStatus(text, snippet, cityRegex);
+                if (locStatus === 'mismatch') {
+                    return;
+                }
+
+                const targetGroup = locStatus === 'confirmed' ? confirmedBuckets : truncatedBuckets;
+
+                const titleHrRank = findBestRoleRank(roleAndCompanyTitle, hrRoleList);
+                if (titleHrRank !== Infinity && isTitleOwnedByTargetEntity(roleAndCompanyTitle, hrRoleList[titleHrRank], strictEntityRegexes)) {
+                    targetGroup.t1Hr.push({ url, rank: titleHrRank });
+                    return;
+                }
+
+                const titleTopRank = findBestRoleRank(roleAndCompanyTitle, fallbackRoleList);
+                if (titleTopRank !== Infinity && isTitleOwnedByTargetEntity(roleAndCompanyTitle, fallbackRoleList[titleTopRank], strictEntityRegexes)) {
+                    targetGroup.t1Top.push({ url, rank: titleTopRank });
+                    return;
+                }
+
+                const cleanSnippetScope = buildCleanSnippetRoleScope(snippet);
+
+                const snippetHrRank = findBestRoleRank(cleanSnippetScope, hrRoleList);
+                if (snippetHrRank !== Infinity) {
+                    targetGroup.t2Hr.push({ url, rank: snippetHrRank });
+                    return;
+                }
+
+                const snippetTopRank = findBestRoleRank(cleanSnippetScope, fallbackRoleList);
+                if (snippetTopRank !== Infinity) {
+                    targetGroup.t2Top.push({ url, rank: snippetTopRank });
+                }
+            });
+
+            function pickBestFromGroup(group, locBadge) {
+                if (group.t1Hr.length > 0) {
+                    group.t1Hr.sort((a, b) => a.rank - b.rank);
+                    return {
+                        url: group.t1Hr[0].url,
+                        label: `🔥 Tier-1 HR (${hrRoleList[group.t1Hr[0].rank]}) ${locBadge}`
+                    };
+                }
+                if (group.t1Top.length > 0) {
+                    group.t1Top.sort((a, b) => a.rank - b.rank);
+                    return {
+                        url: group.t1Top[0].url,
+                        label: `👑 Tier-1 Top (${fallbackRoleList[group.t1Top[0].rank]}) ${locBadge}`
+                    };
+                }
+                if (group.t2Hr.length > 0) {
+                    group.t2Hr.sort((a, b) => a.rank - b.rank);
+                    return {
+                        url: group.t2Hr[0].url,
+                        label: `⚡ Tier-2 HR (${hrRoleList[group.t2Hr[0].rank]}) ${locBadge}`
+                    };
+                }
+                if (group.t2Top.length > 0) {
+                    group.t2Top.sort((a, b) => a.rank - b.rank);
+                    return {
+                        url: group.t2Top[0].url,
+                        label: `🏢 Tier-2 Top (${fallbackRoleList[group.t2Top[0].rank]}) ${locBadge}`
+                    };
+                }
+                return null;
+            }
+
+            const winner =
+                pickBestFromGroup(confirmedBuckets, '') ||
+                pickBestFromGroup(truncatedBuckets, '[Est. Loc]');
+
+            const topPick = winner ? winner.url : "NA";
+            const matchSource = winner ? winner.label : "No Match";
+
+            pickLabelEl.innerText = `Result: ${matchSource}`;
+            statusEl.innerText = `✅ Tab #${tabMeta.tabIndex + 1} Saved!`;
+            statusEl.style.color = '#f9e2af';
+
+            saveTabResult(topPick);
+        } catch (err) {
+            console.error('RG Scan Error:', err);
+            saveTabResult("NA");
+        } finally {
+            isScanning = false;
+        }
+    }
+
+    document.getElementById('rg-scan-btn').onclick = runAutoScan;
+    document.getElementById('rg-category').onchange = runAutoScan;
+
+    // Reliable Clipboard Copy (Unchanged order & behavior)
+    document.getElementById('rg-copy-btn').onclick = () => {
+        syncEditedBatchLines();
+        refreshBatchUI();
+        const summary = getBatchSummary();
+        if (summary.timeoutCount > 0) {
+            const proceed = confirm(`⚠️ Warning: ${summary.timeoutCount} tab(s) timed out due to slow network (marked as "TIMEOUT").\n\nClick OK to copy anyway, or Cancel to go re-scan those tabs first.`);
+            if (!proceed) return;
+        }
+
+        const textToCopy = outputEl.value;
+
+        if (typeof GM_setClipboard !== 'undefined') {
+            GM_setClipboard(textToCopy, 'text');
+        } else {
+            outputEl.focus();
+            outputEl.select();
+            document.execCommand('copy');
+        }
+
+        const copyBtn = document.getElementById('rg-copy-btn');
+        copyBtn.innerText = '✅ Copied!';
+        workerSleep(2000).then(() => copyBtn.innerText = '📋 Copy Sheet Column');
+    };
+
+    document.getElementById('rg-clear-btn').onclick = () => {
+        const meta = getActiveBatchMeta();
+        for (let i = 0; i < meta.total; i++) {
+            const k = `rg_res_${meta.batchId}_${i}`;
+            try { localStorage.removeItem(k); } catch (e) {}
+            GM_setValue(k, null);
+        }
+        refreshBatchUI();
+    };
+
+    // Auto-Trigger Watcher powered by Anti-Freeze Web Worker
+    let autoTriggered = false;
+    let attempts = 0;
+    const watcherId = workerSetInterval(() => {
+        attempts++;
+        const hasResults = document.querySelectorAll('.gsc-webResult.gsc-result').length > 0;
+        const noResultsEl = document.querySelector('.gs-no-results-result');
+
+        if (hasResults && !autoTriggered) {
+            autoTriggered = true;
+            workerClearInterval(watcherId);
+            workerSleep(1000).then(runAutoScan);
+        } else if (noResultsEl && !autoTriggered) {
+            autoTriggered = true;
+            workerClearInterval(watcherId);
+            document.getElementById('rg-pick-label').innerText = "Result: Genuine No Results";
+            document.getElementById('rg-status').innerText = `✅ Tab #${tabMeta.tabIndex + 1} Saved as NA`;
+            saveTabResult("NA");
+        } else if (attempts >= 12 && !autoTriggered) {
+            autoTriggered = true;
+            workerClearInterval(watcherId);
+            panel.style.borderColor = '#f38ba8';
+            document.getElementById('rg-timeout-banner').style.display = 'block';
+            document.getElementById('rg-pick-label').innerText = "Result: Network Timeout";
+            document.getElementById('rg-status').innerText = `⚠️ Tab #${tabMeta.tabIndex + 1} Timed Out!`;
+            document.getElementById('rg-status').style.color = '#f38ba8';
+            saveTabResult("TIMEOUT");
+        }
+    }, 800);
+
+})();
