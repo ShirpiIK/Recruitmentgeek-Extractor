@@ -5,8 +5,11 @@ javascript:(function(){
     const names = rawNames.split(/\r?\n/).map(n => n.trim()).filter(Boolean);
     if (names.length === 0) return;
 
-    const rawCities = prompt("2. Paste Cities (one per line, or leave empty):") || "";
+    const rawCities = prompt("2. Paste Districts / Cities (one per line, or leave empty):") || "";
     const cities = rawCities.split(/\r?\n/).map(c => c.trim());
+
+    const rawPins = prompt("3. Paste PIN Codes (one per line, or leave empty):") || "";
+    const pins = rawPins.split(/\r?\n/).map(p => p.trim());
 
     const companyKeywords = '(HR OR "Human Resources" OR "Talent Acquisition" OR Recruiter OR CEO OR Founder OR Director OR "Managing Director" OR "General Manager" OR Manager)';
     const collegeKeywords = '(HR OR "Human Resources" OR Principal OR Director OR Chairman OR Dean OR Registrar OR HOD OR "Placement Officer" OR Professor)';
@@ -27,10 +30,10 @@ javascript:(function(){
 
     names.forEach((entityName, idx) => {
         const city = cities.length === 1 && names.length > 1 ? cities[0] : (cities[idx] || '');
-        const cleanSearchName = entityName.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+        const pin = pins.length === 1 && names.length > 1 ? pins[0] : (pins[idx] || '');
         const keywords = getKeywordsForEntity(entityName);
-        const q = `${cleanSearchName} ${city} ${keywords}`.replace(/\s+/g, ' ').trim();
-        const url = `https://recruitmentgeek.com/tools/linkedin/#gsc.tab=0&gsc.q=${encodeURIComponent(q)}&rg_batch=${batchId}&rg_idx=${idx}&rg_total=${names.length}&rg_name=${encodeURIComponent(entityName)}&rg_city=${encodeURIComponent(city)}`;
+        const q = `${entityName} ${city} ${keywords}`.replace(/\s+/g, ' ').trim();
+        const url = `https://recruitmentgeek.com/tools/linkedin/#gsc.tab=0&gsc.q=${encodeURIComponent(q)}&rg_batch=${batchId}&rg_idx=${idx}&rg_total=${names.length}&rg_name=${encodeURIComponent(entityName)}&rg_city=${encodeURIComponent(city)}&rg_pin=${encodeURIComponent(pin)}`;
         window.open(url, '_blank');
     });
 })();
