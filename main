@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Recruitment Geek Top-1 Sheet Exporter (v8.9 - Editable URLs + Editable Target & Location)
+// @name         Recruitment Geek Top-1 Sheet Exporter (v9.0 - Dynamic PIN Fallback + IAS Title Fix + Custom Roles)
 // @namespace    http://tampermonkey.net/
-// @version      8.9
-// @description  Allows direct inline editing of output URLs and current tab pick without affecting batch row order or clipboard copy, plus editable Target and Location inputs.
+// @version      9.0
+// @description  Checks district/city first, falls back to user-provided PIN code match when snippet shows a PIN instead of district name, supports IAS/PSU headlines, editable URLs/Target/Location/PIN, and custom roles.
 // @match        *://recruitmentgeek.com/tools/linkedin*
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -76,12 +76,13 @@
             "HR Director", "Director HR",
             "DGM HR", "DGM - HR", "Deputy General Manager HR",
             "AGM HR", "AGM - HR", "Assistant General Manager HR",
-            "Senior HR Manager", "HR Manager",
+            "Senior HR Manager", "HR Manager", "HR & Admin Manager",
             "Human Resources Manager", "Manager HR", "Assistant HR Manager",
             "HR Business Partner", "HRBP", "Talent Acquisition Manager", "TA Manager",
             "Talent Acquisition", "Recruitment Manager", "Lead Recruiter",
-            "Senior Recruiter", "Recruiter", "HR Executive", "HR Generalist",
-            "Human Resources", "HR","Human Resources Executive"
+            "Senior Recruiter", "Recruiter", "HR Executive", "Human Resources Executive",
+            "HR & Admin Executive", "HR Admin", "HR Administration", "HR Generalist",
+            "Human Resources", "HR","General Manager(HR)"
         ],
         company: [
             "Business Owner", "Owner", "Proprietor",
@@ -93,9 +94,10 @@
             "General Manager", "Deputy General Manager", "DGM",
             "Head of Unit", "Plant Head", "Operations Manager",
             "Production Manager", "Project Manager", "Product Manager",
-            "Regional Trade Marketing Manager", "Sales Manager", "Marketing Manager", "Manager",
+            "Business Development Manager", "Regional Trade Marketing Manager",
+            "Sales Manager", "Marketing Manager", "Manager",
             "Deputy Manager", "Dy. Manager", "Dy Manager",
-            "Assistant Manager", "Asst. Manager", "Team Lead", "Business Development Manager"
+            "Assistant Manager", "Asst. Manager", "Team Lead","Enterprise Resources Planning Administrator"
         ],
         college: [
             "Chairman", "Chancellor", "Vice Chancellor", "Pro Vice Chancellor",
@@ -135,6 +137,7 @@
         const idxMatch = hash.match(/rg_idx=(\d+)/);
         const totalMatch = hash.match(/rg_total=(\d+)/);
         const cityMatch = hash.match(/rg_city=([^&]*)/);
+        const pinMatch = hash.match(/rg_pin=([^&]*)/);
         const nameMatch = hash.match(/rg_name=([^&]*)/);
         const queryMatch = hash.match(/gsc\.q=([^&]+)/);
 
@@ -143,6 +146,7 @@
             tabIndex: idxMatch ? parseInt(idxMatch[1], 10) : 0,
             totalTabs: totalMatch ? parseInt(totalMatch[1], 10) : 1,
             targetCity: cityMatch ? decodeURIComponent(cityMatch[1]).trim() : '',
+            targetPin: pinMatch ? decodeURIComponent(pinMatch[1]).trim() : '',
             targetName: nameMatch ? decodeURIComponent(nameMatch[1]).trim() : '',
             query: queryMatch ? decodeURIComponent(queryMatch[1]) : 'Manual Search'
         };
@@ -233,6 +237,7 @@
     function buildStrictEntityRegexes(tokenGroups) {
         const fillerPattern = '(?:[^a-z0-9]+(?:(?:pvt|private|ltd|limited|llp|inc|corp|corporation|co|company|the|of|and|for|in|at)[^a-z0-9]+)*)';
         const optionalPrefix = '(?:(?:the|m\\/?s)\\s+)?';
+        const rolePrefixBoundary = '(?:\\b(?:director|managing director|md|ceo|chairman|president|vp|vice president|gm|general manager|manager|head|officer|principal|dean|correspondent|secretary)\\s+)';
 
         return tokenGroups.map(group => {
             const expandedTokens = group.map(t => tokenToPattern(t));
@@ -240,7 +245,7 @@
 
             return {
                 expStartRegex: new RegExp(`^[^a-z0-9]*${optionalPrefix}${joined}(?:$|[^a-z0-9])`, 'i'),
-                headlineBoundaryRegex: new RegExp(`(?:^|(?<!\\.)\\.|[|\\-–—,:]|\\b(?:at|with|for|in)\\b|@)\\s*${optionalPrefix}${joined}(?:$|[^a-z0-9])`, 'i'),
+                headlineBoundaryRegex: new RegExp(`(?:^|(?<!\\.)\\.|[|\\-–—,:]|\\b(?:at|with|for|in)\\b|@|${rolePrefixBoundary})\\s*${optionalPrefix}${joined}(?:$|[^a-z0-9])`, 'i'),
                 pastCompanyDateRegex: new RegExp(`${joined}[^\\n]{0,35}?\\b20\\d{2}\\s*[-–—]\\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)?\\s*20\\d{2}\\b`, 'i'),
                 pastAsRoleRegex: new RegExp(`${joined}(?:\\s*,\\s*[a-zA-Z\\s]{2,25})?\\s*,?\\s*\\bas\\s+(?:an?\\s+)?[a-zA-Z]`, 'i'),
                 companyTenureWindowRegex: new RegExp(`${joined}([^\\n]{0,65})`, 'i')
@@ -266,9 +271,10 @@
         return false;
     }
 
-    // Dynamic Target & Location State
+    // Dynamic Target, Location & PIN State
     let currentTargetName = tabMeta.targetName;
     let currentTargetCity = tabMeta.targetCity;
+    let currentTargetPin = tabMeta.targetPin;
     let strictEntityRegexes = buildStrictEntityRegexes(getEntityTokenGroups(currentTargetName));
 
     function updateTargetEntity(newName) {
@@ -283,6 +289,10 @@
         if (headerTitleEl) {
             headerTitleEl.innerText = `📊 Tab #${tabMeta.tabIndex + 1} (${currentTargetCity || 'All Cities'})`;
         }
+    }
+
+    function updateTargetPin(newPin) {
+        currentTargetPin = (newPin || '').replace(/\s+/g, '').trim();
     }
 
     function stripPersonNameFromTitle(rawTitle) {
@@ -343,16 +353,31 @@
             .replace(/\b(?:iim|iit|nit|iiit|xlri|mdi|bits|vit|srm|university|college|institute|school)\b(?:\s+of)?\s+[a-zA-Z]+/gi, ' ');
     }
 
-    function evaluateLocationStatus(fullText, snippet, cityRegex) {
-        if (!cityRegex) return 'confirmed';
+    function isPinCodeMatching(snippetPin, targetPin) {
+        const cleanTarget = (targetPin || '').replace(/\D/g, '');
+        if (!cleanTarget || cleanTarget.length < 3) return false;
+        if (snippetPin === cleanTarget) return true;
+        // District-level 3-digit PIN prefix match (e.g., 524001 matches 524003 for Nellore)
+        return snippetPin.slice(0, 3) === cleanTarget.slice(0, 3);
+    }
 
-        const cleanedLocationText = stripEducationCityMentions(fullText);
-        if (cityRegex.test(cleanedLocationText)) return 'confirmed';
+    function evaluateLocationStatus(fullText, snippet, cityRegex, targetPin) {
+        if (!cityRegex && !targetPin) return 'confirmed';
 
+        // 1. Primary check: District / City name in profile text (excluding education colleges)
+        if (cityRegex) {
+            const cleanedLocationText = stripEducationCityMentions(fullText);
+            if (cityRegex.test(cleanedLocationText)) return 'confirmed';
+        }
+
+        // 2. Fallback check: If snippet shows a 6-digit PIN code instead of district name
         const locMatch = snippet.match(/location:\s*([^·\n]+)/i);
         if (locMatch) {
             const locValue = locMatch[1].trim();
-            if (/^\d{6}\b/.test(locValue)) return 'confirmed';
+            const pinInLoc = locValue.match(/^(\d{6})\b/);
+            if (pinInLoc) {
+                return isPinCodeMatching(pinInLoc[1], targetPin) ? 'confirmed' : 'mismatch';
+            }
             if (/^\.\.\./.test(locValue)) return 'truncated';
             return 'mismatch';
         }
@@ -454,8 +479,12 @@
                     <input id="rg-target-input" type="text" placeholder="Any Company (or edit...)" style="flex:1; min-width:0; background:#313244; color:#f5e0dc; border:1px solid #45475a; border-radius:4px; padding:3px 6px; font-size:11px; font-weight:600; outline:none;" />
                 </div>
                 <div style="display:flex; align-items:center; gap:6px;">
-                    <span style="white-space:nowrap; min-width:64px;">📍 <strong>Location:</strong></span>
-                    <input id="rg-city-input" type="text" placeholder="All Cities (or edit...)" style="flex:1; min-width:0; background:#313244; color:#94e2d5; border:1px solid #45475a; border-radius:4px; padding:3px 6px; font-size:11px; font-weight:600; outline:none;" />
+                    <span style="white-space:nowrap; min-width:64px;">📍 <strong>District:</strong></span>
+                    <input id="rg-city-input" type="text" placeholder="All Districts (or edit...)" style="flex:1; min-width:0; background:#313244; color:#94e2d5; border:1px solid #45475a; border-radius:4px; padding:3px 6px; font-size:11px; font-weight:600; outline:none;" />
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <span style="white-space:nowrap; min-width:64px;">📮 <strong>PIN:</strong></span>
+                    <input id="rg-pin-input" type="text" placeholder="Optional PIN (e.g. 524001)" style="flex:1; min-width:0; background:#313244; color:#f9e2af; border:1px solid #45475a; border-radius:4px; padding:3px 6px; font-size:11px; font-weight:600; outline:none;" />
                 </div>
             </div>
 
@@ -528,6 +557,7 @@
             e.preventDefault();
             updateTargetEntity(targetInputEl.value);
             updateTargetLocation(cityInputEl.value);
+            updateTargetPin(pinInputEl.value);
             runAutoScan();
         }
     });
@@ -539,6 +569,19 @@
             e.preventDefault();
             updateTargetEntity(targetInputEl.value);
             updateTargetLocation(cityInputEl.value);
+            updateTargetPin(pinInputEl.value);
+            runAutoScan();
+        }
+    });
+
+    const pinInputEl = document.getElementById('rg-pin-input');
+    pinInputEl.value = currentTargetPin;
+    pinInputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            updateTargetEntity(targetInputEl.value);
+            updateTargetLocation(cityInputEl.value);
+            updateTargetPin(pinInputEl.value);
             runAutoScan();
         }
     });
@@ -591,7 +634,6 @@
         const summary = getBatchSummary();
         document.getElementById('rg-batch-progress').innerText = `Tabs Ready: ${summary.readyCount} / ${summary.total}`;
 
-        // Do not overwrite textarea while user is actively typing/editing inside it
         if (document.activeElement !== outputEl) {
             const newText = summary.lines.join('\n');
             if (outputEl.value !== newText) {
@@ -599,7 +641,6 @@
             }
         }
 
-        // Keep current tab's pick box synced if another tab updated its slot
         const myCurrentVal = readSharedResult(`rg_res_${tabMeta.batchId}_${tabMeta.tabIndex}`);
         if (myCurrentVal !== null && document.activeElement !== thisPickInputEl && thisPickInputEl.value !== myCurrentVal) {
             thisPickInputEl.value = myCurrentVal;
@@ -730,6 +771,7 @@
         try {
             updateTargetEntity(targetInputEl.value);
             updateTargetLocation(cityInputEl.value);
+            updateTargetPin(pinInputEl.value);
 
             document.getElementById('rg-timeout-banner').style.display = 'none';
             panel.style.borderColor = '#313244';
@@ -822,6 +864,10 @@
                         if (!formerRegex.test(firstExpSegment)) {
                             isCurrentEntityMatch = strictEntityRegexes.some(rxObj => rxObj.expStartRegex.test(firstExpSegment));
                         }
+                        // Fallback for IAS / deputed officers whose Experience says IAS but Title explicitly names the target organization
+                        if (!isCurrentEntityMatch && !formerRegex.test(roleAndCompanyTitle)) {
+                            isCurrentEntityMatch = strictEntityRegexes.some(rxObj => rxObj.headlineBoundaryRegex.test(roleAndCompanyTitle));
+                        }
                     } else {
                         const hasPastCompanyDate = strictEntityRegexes.some(
                             rxObj => rxObj.pastCompanyDateRegex.test(snippet) && !/\bpresent\b/i.test(snippet)
@@ -843,7 +889,7 @@
                     if (!isCurrentEntityMatch) return;
                 }
 
-                const locStatus = evaluateLocationStatus(text, snippet, cityRegex);
+                const locStatus = evaluateLocationStatus(text, snippet, cityRegex, currentTargetPin);
                 if (locStatus === 'mismatch') {
                     return;
                 }
