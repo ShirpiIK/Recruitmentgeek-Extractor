@@ -535,7 +535,7 @@
                     <span id="rg-batch-progress" style="font-weight:bold; color:#f9e2af; font-size:12px;">Tabs Ready: 0 / ${tabMeta.totalTabs}</span>
                     <span id="rg-timeout-count" style="font-weight:bold; color:#f38ba8; font-size:11px;"></span>
                 </div>
-                <textarea id="rg-output" rows="8" spellcheck="false" style="width:100%; box-sizing:border-box; background:#11111b; color:#a6e3a1; border:1px solid #45475a; border-radius:6px; padding:6px; font-size:11px; white-space:pre; overflow-x:auto; outline:none;"></textarea>
+                <textarea id="rg-output" rows="8" readonly spellcheck="false" style="width:100%; box-sizing:border-box; background:#11111b; color:#a6e3a1; border:1px solid #45475a; border-radius:6px; padding:6px; font-size:11px; white-space:pre; overflow-x:auto; outline:none;"></textarea>
 
                 <div style="display:flex; gap:6px; margin-top:8px;">
                     <button id="rg-copy-btn" style="flex:2; padding:9px; background:#a6e3a1; color:#11111b; font-weight:bold; border:none; border-radius:6px; cursor:pointer; font-size:12px;">
@@ -605,30 +605,7 @@
         }
     });
 
-    // Inline Edit Listener for Batch Output Textarea (Preserves exact line-by-line order)
-    const outputEl = document.getElementById('rg-output');
-    function syncEditedBatchLines() {
-        const meta = getActiveBatchMeta();
-        const editedLines = outputEl.value.split('\n');
-        for (let i = 0; i < meta.total; i++) {
-            if (i < editedLines.length) {
-                const lineVal = editedLines[i].trim();
-                const currentStored = readSharedResult(`rg_res_${meta.batchId}_${i}`);
-                if (lineVal !== '' && lineVal !== 'WAITING...' && lineVal !== currentStored) {
-                    saveIndexResult(meta.batchId, i, lineVal);
-                    if (meta.batchId === tabMeta.batchId && i === tabMeta.tabIndex && document.activeElement !== thisPickInputEl) {
-                        thisPickInputEl.value = lineVal;
-                        thisPickInputEl.style.color = lineVal === "NA" ? "#f38ba8" : "#a6e3a1";
-                    }
-                }
-            }
-        }
-    }
-    outputEl.addEventListener('input', syncEditedBatchLines);
-    outputEl.addEventListener('blur', () => {
-        syncEditedBatchLines();
-        refreshBatchUI();
-    });
+   const outputEl = document.getElementById('rg-output');
 
     function refreshBatchUI() {
         const summary = getBatchSummary();
@@ -979,7 +956,6 @@
 
     // Reliable Clipboard Copy (Unchanged order & behavior)
     document.getElementById('rg-copy-btn').onclick = () => {
-        syncEditedBatchLines();
         refreshBatchUI();
         const summary = getBatchSummary();
         if (summary.timeoutCount > 0) {
